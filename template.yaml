@@ -1,0 +1,113 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Race telemetry ingest with an IoT rule, Lambda validation and DynamoDB storage
+Parameters:
+  CarId:
+    Type: String
+    Default: formula-student-01
+    AllowedPattern: '[A-Za-z0-9_-]+'
+Resources:
+  Readings:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: car_id
+          AttributeType: S
+        - AttributeName: seq
+          AttributeType: N
+      KeySchema:
+        - AttributeName: car_id
+          KeyType: HASH
+        - AttributeName: seq
+          KeyType: RANGE
+  IngestRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WriteReadingsAndLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt Readings.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub '${IngestLogGroup.Arn}:*'
+  IngestLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-ingest'
+      RetentionInDays: 7
+  Ingest:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-ingest'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt IngestRole.Arn
+      Timeout: 10
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref Readings
+          EXPECTED_CAR_ID: !Ref CarId
+      Code:
+        ZipFile: |
+          import json
+          import os
+          from decimal import Decimal
+          import boto3
+          from botocore.exceptions import ClientError
+
+          table = boto3.resource('dynamodb').Table(os.environ['TABLE_NAME'])
+          def handler(event, context):
+              required = ('car_id', 'seq', 'timestamp', 'lap', 'speed_kmh', 'battery_temp_c')
+              if not isinstance(event, dict) or any(k not in event for k in required):
+                  print(json.dumps({'status': 'invalid', 'reason': 'missing fields'}))
+                  return
+              if event['car_id'] != os.environ['EXPECTED_CAR_ID'] or type(event['seq']) is not int or event['seq'] < 1:
+                  print(json.dumps({'status': 'invalid', 'reason': 'car or sequence'}))
+                  return
+              if not isinstance(event['timestamp'], str) or any(type(event[k]) not in (int, float) for k in ('lap', 'speed_kmh', 'battery_temp_c')):
+                  print(json.dumps({'status': 'invalid', 'reason': 'field types'}))
+                  return
+              item = json.loads(json.dumps(event), parse_float=Decimal)
+              try:
+                  table.put_item(Item=item, ConditionExpression='attribute_not_exists(car_id) AND attribute_not_exists(seq)')
+                  print(json.dumps({'status': 'stored', 'seq': event['seq']}))
+              except ClientError as exc:
+                  if exc.response['Error']['Code'] == 'ConditionalCheckFailedException':
+                      print(json.dumps({'status': 'duplicate', 'seq': event['seq']}))
+                      return
+                  raise
+  IoTInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Ingest
+      Principal: iot.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:rule/${TelemetryRule}'
+  TelemetryRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: !Sub "SELECT * FROM 'race/${CarId}/telemetry'"
+        RuleDisabled: false
+        Actions:
+          - Lambda:
+              FunctionArn: !GetAtt Ingest.Arn
+Outputs:
+  TableName:
+    Value: !Ref Readings
+  Topic:
+    Value: !Sub 'race/${CarId}/telemetry'
+  IoTPolicyDocument:
+    Description: Use this topic as the only publish resource in your device certificate policy
+    Value: !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:topic/race/${CarId}/telemetry'
